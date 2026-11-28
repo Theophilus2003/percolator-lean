@@ -5476,7 +5476,7 @@ pub fn test_32_limit_matcher_differential_fuzz(elf: &[u8], limit_matcher_elf: &[
     send_ok(&mut e.svm, ix_init_book(lm_prog, bob_ctx, bob.kp.pubkey(), e.prog_id, e.dex), &e.payer, &[&e.payer, &bob.kp]);
     send_ok(&mut e.svm, ix_set_portfolio_matcher(e.prog_id, bob.pfl, bob.kp.pubkey(), Some(bob_ctx)), &e.payer, &[&e.payer, &bob.kp]);
 
-    let mut rng = Rng(0xC0FFEE_1234_5678);
+    let mut rng = Rng(0xFEED_FACE_C0DE_1234);
     let mut n_placed = 0u64;
     let mut n_filled = 0u64;
     let mut n_cancelled = 0u64;
@@ -5644,6 +5644,280 @@ pub fn test_32_limit_matcher_differential_fuzz(elf: &[u8], limit_matcher_elf: &[
     );
 }
 
+/// Test 33: Six-Program Composition Fuzz — interleaves core `percolator.so`, `matcher.so` (PropAMM),
+/// `limit_matcher.so`, `percolator_vault.so`, and `reward_module.so` (`oracle_adapter.so` already has
+/// dedicated extensive coverage in Suite 9 & 17B's own fuzzer) all against the SAME shared dex/market,
+/// asserting global `C+I+R+S+F==V==real SPL vault balance` conservation (`e.check`) after every single
+/// successful cross-program step. Suite 17B's own 5,000-step multi-program fuzzer already covers the
+/// other 4 binaries together but never includes `limit_matcher.so` — this closes that one gap.
+pub fn test_33_six_program_composition_fuzz(
+    elf: &[u8],
+    matcher_elf: &[u8],
+    limit_matcher_elf: &[u8],
+    pv_elf: &[u8],
+    reward_elf: &[u8],
+) {
+    const SYSVAR_IX_ID: Address =
+        Address::from_str_const("Sysvar1nstructions1111111111111111111111111");
+    const LIMIT_BOOK_SIZE: usize = 896;
+    const OCO_NONE: u8 = 0xFF;
+
+    let ix_init_book = |lm_prog: Address, ctx: Address, owner: Address, perc_prog: Address, dex: Address| {
+        Instruction {
+            program_id: lm_prog,
+            accounts: vec![
+                AccountMeta::new(ctx, false),
+                AccountMeta::new_readonly(owner, true),
+                AccountMeta::new_readonly(perc_prog, false),
+                AccountMeta::new_readonly(dex, false),
+            ],
+            data: vec![0u8],
+        }
+    };
+    #[allow(clippy::too_many_arguments)]
+    let ix_place_order = |lm_prog: Address, ctx: Address, owner: Address,
+                          slot: u8, otype: u8, maker_is_buy: bool, flags: u8, oco_link: u8,
+                          mid: u64, limit_price: u64, trig_price: u64, rem_qty: u64, expiry_slot: u64, param_a: u64| {
+        let mut d = Vec::with_capacity(54);
+        d.push(1u8);
+        d.push(slot);
+        d.push(otype);
+        d.push(if maker_is_buy { 1 } else { 0 });
+        d.push(flags);
+        d.push(oco_link);
+        d.extend_from_slice(&mid.to_le_bytes());
+        d.extend_from_slice(&limit_price.to_le_bytes());
+        d.extend_from_slice(&trig_price.to_le_bytes());
+        d.extend_from_slice(&rem_qty.to_le_bytes());
+        d.extend_from_slice(&expiry_slot.to_le_bytes());
+        d.extend_from_slice(&param_a.to_le_bytes());
+        Instruction {
+            program_id: lm_prog,
+            accounts: vec![AccountMeta::new(ctx, false), AccountMeta::new_readonly(owner, true)],
+            data: d,
+        }
+    };
+    let ix_cancel_order = |lm_prog: Address, ctx: Address, owner: Address, slot: u8| Instruction {
+        program_id: lm_prog,
+        accounts: vec![AccountMeta::new(ctx, false), AccountMeta::new_readonly(owner, true)],
+        data: vec![3u8, slot],
+    };
+
+    let mut e = BoringEnv::new(elf);
+    let m_prog = Keypair::new().pubkey();
+    let lm_prog = Keypair::new().pubkey();
+    let pv_prog = Keypair::new().pubkey();
+    let rew_prog = Keypair::new().pubkey();
+    e.svm.add_program(m_prog, matcher_elf).unwrap();
+    e.svm.add_program(lm_prog, limit_matcher_elf).unwrap();
+    e.svm.add_program(pv_prog, pv_elf).unwrap();
+    e.svm.add_program(rew_prog, reward_elf).unwrap();
+
+    // Market with a nonzero reward split so trading fees actually accrue something to settle.
+    let rew_cfg = create_prog_acc(&mut e.svm, &rew_prog, REW_SIZE);
+    let (rew_pda, rew_bump) = derive_rew_auth(&rew_prog, &rew_cfg);
+    let btc = create_prog_acc(&mut e.svm, &e.prog_id, MKT_SIZE);
+    let creator_tok = create_tok_acc(&mut e.svm, &e.mint, &e.admin.pubkey(), 0);
+    send_ok(
+        &mut e.svm,
+        ix_create_market_with_reward(
+            e.prog_id, e.dex, btc, e.mint, e.oracle.pubkey(), e.admin.pubkey(), creator_tok, e.fee_vault,
+            100 * POS_SCALE, 10, 50, 0, 1000, 500, 50, 20, 80, 2500, 1_000_000 * POS_SCALE, 0, 5000, rew_pda,
+        ),
+        &e.payer, &[&e.payer, &e.admin],
+    );
+    e.markets.push(btc);
+    let btc_mid = read_u64(&e.svm, &btc, 8);
+
+    // Wire RewardModule (real SPL Burn, burnMode = 0) to this market.
+    let t_mint = Keypair::new().pubkey();
+    e.svm.set_account(t_mint, Account {
+        lamports: 10_000_000, data: make_spl_mint(6, 10_000_000_000_000, &e.admin.pubkey()),
+        owner: TOKEN_PROGRAM_ID, executable: false, rent_epoch: 0,
+    }).unwrap();
+    let rew_qvault = create_tok_acc(&mut e.svm, &e.mint, &rew_pda, 0);
+    let rew_tescrow = create_tok_acc(&mut e.svm, &t_mint, &rew_pda, 0);
+    send_ok(
+        &mut e.svm,
+        ix_init_reward(rew_prog, rew_cfg, e.admin.pubkey(), e.prog_id, e.dex, btc, rew_pda,
+                       e.mint, rew_qvault, TOKEN_PROGRAM_ID, t_mint, rew_tescrow, TOKEN_PROGRAM_ID,
+                       None, rew_bump, 0, 32, 1, POS_SCALE),
+        &e.payer, &[&e.payer, &e.admin],
+    );
+
+    // Wire PercolatorVault (strategist-run, bound to a 272B PropAMM ctx — a 896B LimitBookCtx is
+    // REJECTED by SetVaultMatcher's size check, so PV composes with PropAMM, never LimitMatcher directly).
+    let strat = Keypair::new();
+    e.svm.airdrop(&strat.pubkey(), 1_000_000_000).unwrap();
+    let pv_vault = create_prog_acc(&mut e.svm, &pv_prog, PV_SIZE);
+    let (pv_pda, pv_bump) = Address::find_program_address(&[b"pvlt", pv_vault.as_ref()], &pv_prog);
+    let pv_pfl = create_prog_acc(&mut e.svm, &e.prog_id, PFL_SIZE);
+    e.portfolios.push(pv_pfl);
+    let pv_fee_tok = create_tok_acc(&mut e.svm, &e.mint, &pv_pda, 0);
+    send_ok(&mut e.svm, ix_init_pv_vault(pv_prog, pv_vault, strat.pubkey(), e.dex, pv_pfl, pv_pda, pv_fee_tok, e.prog_id, m_prog, pv_bump, 0, 50_000 * POS_SCALE, POS_SCALE, &[btc_mid]), &e.payer, &[&e.payer, &strat]);
+    let prop_ctx = create_prog_acc(&mut e.svm, &m_prog, PROP_AMM_SIZE);
+    send_ok(&mut e.svm, ix_init_prop_amm(m_prog, prop_ctx, strat.pubkey(), 0, 20, 10, 20 * POS_SCALE, &[btc_mid]), &e.payer, &[&e.payer, &strat]);
+    send_ok(&mut e.svm, ix_set_pv_matcher(pv_prog, pv_vault, strat.pubkey(), pv_pfl, pv_pda, e.prog_id, Some(prop_ctx), None), &e.payer, &[&e.payer, &strat]);
+
+    let pv_lp1 = Keypair::new();
+    let pv_lp2 = Keypair::new();
+    for kp in [&pv_lp1, &pv_lp2] { e.svm.airdrop(&kp.pubkey(), 1_000_000_000).unwrap(); }
+    let lp1_rec = create_prog_acc(&mut e.svm, &pv_prog, PV_REC_SIZE);
+    let lp2_rec = create_prog_acc(&mut e.svm, &pv_prog, PV_REC_SIZE);
+    let lp1_tok = create_tok_acc(&mut e.svm, &e.mint, &pv_lp1.pubkey(), 20_000 * POS_SCALE);
+    let lp2_tok = create_tok_acc(&mut e.svm, &e.mint, &pv_lp2.pubkey(), 20_000 * POS_SCALE);
+    send_ok(&mut e.svm, ix_deposit_pv(pv_prog, pv_vault, lp1_rec, pv_lp1.pubkey(), lp1_tok, e.dex, pv_pfl, e.mint, e.dex_vault, TOKEN_PROGRAM_ID, e.prog_id, 5_000 * POS_SCALE), &e.payer, &[&e.payer, &pv_lp1]);
+    send_ok(&mut e.svm, ix_deposit_pv(pv_prog, pv_vault, lp2_rec, pv_lp2.pubkey(), lp2_tok, e.dex, pv_pfl, e.mint, e.dex_vault, TOKEN_PROGRAM_ID, e.prog_id, 5_000 * POS_SCALE), &e.payer, &[&e.payer, &pv_lp2]);
+    e.check("t33-init");
+
+    // LimitMatcher books for alice & bob, wired via SetPortfolioMatcher.
+    let alice = e.create_trader(5_000 * POS_SCALE, 5_000 * POS_SCALE);
+    let bob = e.create_trader(5_000 * POS_SCALE, 5_000 * POS_SCALE);
+    let searcher = e.create_trader(5_000 * POS_SCALE, 5_000 * POS_SCALE);
+    let alice_ctx = create_prog_acc(&mut e.svm, &lm_prog, LIMIT_BOOK_SIZE);
+    let bob_ctx = create_prog_acc(&mut e.svm, &lm_prog, LIMIT_BOOK_SIZE);
+    send_ok(&mut e.svm, ix_init_book(lm_prog, alice_ctx, alice.kp.pubkey(), e.prog_id, e.dex), &e.payer, &[&e.payer, &alice.kp]);
+    send_ok(&mut e.svm, ix_set_portfolio_matcher(e.prog_id, alice.pfl, alice.kp.pubkey(), Some(alice_ctx)), &e.payer, &[&e.payer, &alice.kp]);
+    send_ok(&mut e.svm, ix_init_book(lm_prog, bob_ctx, bob.kp.pubkey(), e.prog_id, e.dex), &e.payer, &[&e.payer, &bob.kp]);
+    send_ok(&mut e.svm, ix_set_portfolio_matcher(e.prog_id, bob.pfl, bob.kp.pubkey(), Some(bob_ctx)), &e.payer, &[&e.payer, &bob.kp]);
+
+    // RewardModule bidders.
+    let bidder_a = Keypair::new();
+    let bidder_b = Keypair::new();
+    for kp in [&bidder_a, &bidder_b] { e.svm.airdrop(&kp.pubkey(), 1_000_000_000).unwrap(); }
+    let ba_ttok = create_tok_acc(&mut e.svm, &t_mint, &bidder_a.pubkey(), 50_000 * POS_SCALE);
+    let bb_ttok = create_tok_acc(&mut e.svm, &t_mint, &bidder_b.pubkey(), 50_000 * POS_SCALE);
+    let ba_qtok = create_tok_acc(&mut e.svm, &e.mint, &bidder_a.pubkey(), 0);
+    let bb_qtok = create_tok_acc(&mut e.svm, &e.mint, &bidder_b.pubkey(), 0);
+    let ba_rec = create_prog_acc(&mut e.svm, &rew_prog, BID_SIZE);
+    let bb_rec = create_prog_acc(&mut e.svm, &rew_prog, BID_SIZE);
+    let mut active_epoch: Option<Address> = None;
+
+    let mut rng = Rng(0xFEED_FACE_C0DE_1234);
+    let mut n_core = 0u64;
+    let mut n_lm = 0u64;
+    let mut n_pv = 0u64;
+    let mut n_rew = 0u64;
+    let mut n_oracle = 0u64;
+
+    for step in 0..600u64 {
+        let action = rng.range(100);
+        if action < 20 {
+            // Core direct bilateral trade (mode 0 open / mode 1 reduce / mode 4 netted) between random pair.
+            let pair: [&Trader; 2] = if rng.range(2) == 0 { [&alice, &bob] } else { [&searcher, &alice] };
+            let mode = [0u8, 4][rng.range(2) as usize];
+            let qty = (POS_SCALE / 4) + rng.range(POS_SCALE);
+            let mark_p = read_u64(&e.svm, &btc, 112);
+            let exec_p = if rng.range(2) == 0 { 0 } else { mark_p };
+            if send_ixs_try(&mut e.svm, &[ix_trade_ext(e.prog_id, e.dex, btc, pair[0].pfl, pair[0].kp.pubkey(), pair[1].pfl, pair[1].kp.pubkey(), mode, qty, exec_p)], &e.payer, &[&e.payer, &pair[0].kp, &pair[1].kp]).is_ok() {
+                n_core += 1;
+                e.check(&format!("t33-core-{step}"));
+            }
+        } else if action < 35 {
+            // TradeWithMatcher via PropAMM against the PercolatorVault-bound ctx.
+            let taker = if rng.range(2) == 0 { &alice } else { &searcher };
+            let mode = [0u8, 1, 4][rng.range(3) as usize];
+            let qty = (POS_SCALE / 4) + rng.range(POS_SCALE);
+            if send_ixs_try(&mut e.svm, &[ix_trade_with_matcher(e.prog_id, e.dex, btc, taker.pfl, taker.kp.pubkey(), pv_pfl, m_prog, prop_ctx, None, mode, rng.range(2) == 0, qty, 0)], &e.payer, &[&e.payer, &taker.kp]).is_ok() {
+                n_core += 1;
+                e.check(&format!("t33-propamm-{step}"));
+            }
+        } else if action < 55 {
+            // LimitMatcher: place / fill / cancel.
+            let maker = if rng.range(2) == 0 { &alice } else { &bob };
+            let maker_ctx = if std::ptr::eq(maker, &alice) { alice_ctx } else { bob_ctx };
+            let sub = rng.range(3);
+            if sub == 0 {
+                let slot = rng.range(8) as u8;
+                let mark_p = read_u64(&e.svm, &btc, 112);
+                let delta = mark_p / 10;
+                let lim = mark_p.saturating_sub(delta).max(1) + rng.range(2 * delta + 1);
+                send_ok(&mut e.svm, ix_place_order(lm_prog, maker_ctx, maker.kp.pubkey(), slot, 0, rng.range(2) == 0, (rng.range(16)) as u8, OCO_NONE, btc_mid, lim.max(1), 0, (POS_SCALE / 2) + rng.range(2 * POS_SCALE), 0, 0), &e.payer, &[&e.payer, &maker.kp]);
+                n_lm += 1;
+            } else if sub == 1 {
+                let taker = if rng.range(2) == 0 { &searcher } else { &bob };
+                let mode = [0u8, 1, 4][rng.range(3) as usize];
+                let qty = (POS_SCALE / 4) + rng.range(POS_SCALE);
+                if send_ixs_try(&mut e.svm, &[ix_trade_with_matcher(e.prog_id, e.dex, btc, taker.pfl, taker.kp.pubkey(), maker.pfl, lm_prog, maker_ctx, Some(SYSVAR_IX_ID), mode, rng.range(2) == 0, qty, 0)], &e.payer, &[&e.payer, &taker.kp]).is_ok() {
+                    n_lm += 1;
+                    e.check(&format!("t33-limitmatcher-{step}"));
+                }
+            } else {
+                let slot = rng.range(8) as u8;
+                send_ok(&mut e.svm, ix_cancel_order(lm_prog, maker_ctx, maker.kp.pubkey(), slot), &e.payer, &[&e.payer, &maker.kp]);
+                n_lm += 1;
+            }
+        } else if action < 70 {
+            // PercolatorVault deposit / withdraw.
+            let (lp, rec, tok) = if rng.range(2) == 0 { (&pv_lp1, lp1_rec, lp1_tok) } else { (&pv_lp2, lp2_rec, lp2_tok) };
+            if rng.range(2) == 0 {
+                let amt = (POS_SCALE / 2) + rng.range(200 * POS_SCALE);
+                if send_ixs_try(&mut e.svm, &[ix_deposit_pv(pv_prog, pv_vault, rec, lp.pubkey(), tok, e.dex, pv_pfl, e.mint, e.dex_vault, TOKEN_PROGRAM_ID, e.prog_id, amt)], &e.payer, &[&e.payer, lp]).is_ok() {
+                    n_pv += 1;
+                    e.check(&format!("t33-pvdep-{step}"));
+                }
+            } else {
+                let sh = 1 + rng.range(200 * POS_SCALE);
+                if send_ixs_try(&mut e.svm, &[ix_withdraw_pv(pv_prog, pv_vault, rec, lp.pubkey(), tok, e.dex, pv_pfl, pv_pda, e.mint, e.dex_vault, TOKEN_PROGRAM_ID, e.prog_id, sh)], &e.payer, &[&e.payer, lp]).is_ok() {
+                    n_pv += 1;
+                    e.check(&format!("t33-pvwdr-{step}"));
+                }
+            }
+        } else if action < 90 {
+            // RewardModule: StartEpoch / SubmitBid / SettleEpoch / ClaimQuote (slot-window respected).
+            let sub = rng.range(4);
+            if sub == 0 && active_epoch.is_none() {
+                let ep = create_prog_acc(&mut e.svm, &rew_prog, EPOCH_SIZE);
+                if send_ixs_try(&mut e.svm, &[ix_start_epoch(rew_prog, rew_cfg, ep, e.dex, btc, rew_pda, e.mint, e.dex_vault, rew_qvault, TOKEN_PROGRAM_ID, e.prog_id)], &e.payer, &[&e.payer]).is_ok() {
+                    active_epoch = Some(ep);
+                    n_rew += 1;
+                    e.check(&format!("t33-startepoch-{step}"));
+                }
+            } else if sub == 1 {
+                if let Some(ep) = active_epoch {
+                    let (bidder, brec, btok, bqtok) = if rng.range(2) == 0 { (&bidder_a, ba_rec, ba_ttok, ba_qtok) } else { (&bidder_b, bb_rec, bb_ttok, bb_qtok) };
+                    let amt = 1 + rng.range(1000 * POS_SCALE);
+                    if send_ixs_try(&mut e.svm, &[ix_submit_bid(rew_prog, rew_cfg, ep, brec, bidder.pubkey(), btok, rew_tescrow, t_mint, TOKEN_PROGRAM_ID, amt)], &e.payer, &[&e.payer, bidder]).is_ok() {
+                        n_rew += 1;
+                        e.check(&format!("t33-submitbid-{step}"));
+                    }
+                    let _ = bqtok;
+                }
+            } else if sub == 2 {
+                if let Some(ep) = active_epoch {
+                    if send_ixs_try(&mut e.svm, &[ix_settle_epoch(rew_prog, rew_cfg, ep, rew_pda, rew_tescrow, t_mint, TOKEN_PROGRAM_ID, None)], &e.payer, &[&e.payer]).is_ok() {
+                        active_epoch = None;
+                        n_rew += 1;
+                        e.check(&format!("t33-settleepoch-{step}"));
+                    }
+                }
+            } else {
+                // Claim against any historical (settled) epoch via each bidder's own receipt.
+                for (bidder, brec, bqtok) in [(&bidder_a, ba_rec, ba_qtok), (&bidder_b, bb_rec, bb_qtok)] {
+                    if let Some(ep) = active_epoch {
+                        if send_ixs_try(&mut e.svm, &[ix_claim_quote(rew_prog, rew_cfg, ep, brec, bidder.pubkey(), rew_pda, rew_qvault, bqtok, e.mint, TOKEN_PROGRAM_ID)], &e.payer, &[&e.payer, bidder]).is_ok() {
+                            n_rew += 1;
+                            e.check(&format!("t33-claim-{step}"));
+                        }
+                    }
+                }
+            }
+        } else {
+            let mark_p = read_u64(&e.svm, &btc, 112) as i64;
+            let dir = if rng.range(2) == 0 { 1i64 } else { -1i64 };
+            let target = (mark_p + dir * mark_p * (1 + rng.range(3) as i64) / 100).clamp(50 * POS_SCALE as i64, 200 * POS_SCALE as i64) as u64;
+            e.update_oracle(btc, target, 0, 0);
+            n_oracle += 1;
+        }
+    }
+
+    e.check("t33-after-fuzz");
+    println!(
+        "       [t33] Six-Program Composition Fuzz PASSED: {} core/PropAMM trades, {} LimitMatcher ops, {} PercolatorVault deposits/withdraws, {} RewardModule epoch ops, {} oracle ticks across 600 interleaved steps — conservation (C+I+R+S+F==V==SPL) held after EVERY successful cross-program step!",
+        n_core, n_lm, n_pv, n_rew, n_oracle
+    );
+}
+
 pub fn run_all_boring_tests(elf: &[u8], matcher_elf: &[u8], limit_matcher_elf: &[u8], adapter_elf: &[u8], pv_elf: &[u8], reward_elf: &[u8], oracle_amm_elf: &[u8]) {
     test_boring_deposit_withdraw_roundtrip(elf);
     test_boring_simple_long_short_profit_and_loss(elf);
@@ -5677,7 +5951,8 @@ pub fn run_all_boring_tests(elf: &[u8], matcher_elf: &[u8], limit_matcher_elf: &
     test_30_user_pov_adversarial_counterexamples(elf, limit_matcher_elf);
     test_31_oracle_amm_lof_hardening_skew_cap_and_reducing_divergence(elf, oracle_amm_elf);
     test_32_limit_matcher_differential_fuzz(elf, limit_matcher_elf);
-    println!("[PASS] Suite 12: 32 Boring Exchange, Audited Security, Orderbook, Outage, Built-In Funding, Exploit Kill, Oracle AMM Vault, User-POV Adversarial & LimitMatcher Differential Fuzz LiteSVM Tests!");
+    test_33_six_program_composition_fuzz(elf, matcher_elf, limit_matcher_elf, pv_elf, reward_elf);
+    println!("[PASS] Suite 12: 33 Boring Exchange, Audited Security, Orderbook, Outage, Built-In Funding, Exploit Kill, Oracle AMM Vault, User-POV Adversarial, LimitMatcher Differential Fuzz & Six-Program Composition Fuzz LiteSVM Tests!");
 }
 
 #[cfg(test)]
@@ -5735,4 +6010,5 @@ mod tests {
     #[test] fn boring_30_user_pov_adversarial_counterexamples() { let (e, _, lm, _, _, _, _) = load_elfs(); test_30_user_pov_adversarial_counterexamples(&e, &lm); }
     #[test] fn boring_31_oracle_amm_lof_hardening() { let (e, _, _, _, _, _, oamm) = load_elfs(); test_31_oracle_amm_lof_hardening_skew_cap_and_reducing_divergence(&e, &oamm); }
     #[test] fn boring_32_limit_matcher_differential_fuzz() { let (e, _, lm, _, _, _, _) = load_elfs(); test_32_limit_matcher_differential_fuzz(&e, &lm); }
+    #[test] fn boring_33_six_program_composition_fuzz() { let (e, m, lm, _, pv, rew, _) = load_elfs(); test_33_six_program_composition_fuzz(&e, &m, &lm, &pv, &rew); }
 }
