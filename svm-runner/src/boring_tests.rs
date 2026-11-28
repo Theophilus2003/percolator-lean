@@ -5227,12 +5227,38 @@ fn test_31_oracle_amm_matcher_skew_rebate_drain(elf: &[u8], pv_elf: &[u8], oracl
     let tok_b = create_tok_acc(&mut e.svm, &e.mint, &lp_b.pubkey(), 10_000 * POS_SCALE);
     send_ok(&mut e.svm, ix_deposit_pv(pv_prog, vault_b, rec_b, lp_b.pubkey(), tok_b, e.dex, pfl_b, e.mint, e.dex_vault, TOKEN_PROGRAM_ID, e.prog_id, 10_000 * POS_SCALE), &e.payer, &[&e.payer, &lp_b]);
 
-    // `OracleAmmMatcher` config: EVERY individual bound in `handleInitOracleAmm` is satisfied
-    // (reduceSpreadBps(3) <= baseSpreadBps(15) <= 10_000; maxSkewBps(200) <= 10_000; impactBps(10) <=
-    // 10_000; confMultBps(0) <= 50_000; maxConfBps(500) <= 10_000; maxUtilBps(50_000) <= 50_000) --
-    // nothing here is out-of-spec or obviously malicious-looking. The ONLY missing invariant is that
-    // `maxSkewBps` (200 bps) is NOT bounded relative to `reduceSpreadBps + baseSpreadBps + impactBps`
-    // (3+15+10 = 28 bps), which is exactly the gap this exploit uses.
+    // ---------------------------------------------------------------------
+    // FIX REGRESSION PART A: the originally-exploited config (maxSkewBps=200 > reduceSpreadBps(3)
+    // + baseSpreadBps(15) + impactBps(10) = 28) MUST now be rejected outright at `InitOracleAmm`
+    // with the new `AErr.invalidSkewCap` (Custom 606), before a drainable AMM can even be created.
+    // Every OTHER individual bound in `handleInitOracleAmm` is still satisfied here (reduceSpreadBps
+    // <= baseSpreadBps <= 10_000; maxSkewBps <= 10_000; impactBps <= 10_000; confMultBps <= 50_000;
+    // maxConfBps <= 10_000; maxUtilBps <= 50_000) -- the ONLY thing that now fails is the new
+    // cross-field check, confirming the fix (not some unrelated validation) is what closes this.
+    // ---------------------------------------------------------------------
+    let amm_ctx_bad = create_prog_acc(&mut e.svm, &amm_prog, ORACLE_AMM_SIZE);
+    send_err_custom(
+        &mut e.svm,
+        ix_init_oracle_amm(
+            amm_prog, amm_ctx_bad, strat_b.pubkey(), feed_acc,
+            0, 0, m_amm_id,
+            15,              // baseSpreadBps = 15 bps (0.15%)
+            3,               // reduceSpreadBps = 3 bps (0.03%)
+            200,             // maxSkewBps = 200 bps (2.00%)  <-- the originally-exploited parameter
+            10,              // impactBps = 10 bps (0.10%)
+            0, 10 * POS_SCALE, 10 * POS_SCALE, 50_000, 20, 500, None,
+        ),
+        &e.payer, &[&e.payer, &strat_b], 606,
+        "InitOracleAmm MUST reject maxSkewBps > reduceSpreadBps+baseSpreadBps+impactBps (AErr.invalidSkewCap)",
+    );
+    println!("       [t31] FIX PART A: the originally-exploited config (maxSkewBps=200) is now REJECTED at InitOracleAmm with Custom(606) -- a drainable AMM can no longer be created!");
+
+    // ---------------------------------------------------------------------
+    // FIX REGRESSION PART B: a BOUNDARY-SAFE config with `maxSkewBps` set to EXACTLY the new cap
+    // (reduceSpreadBps + baseSpreadBps + impactBps = 3 + 15 + 10 = 28, i.e. the most aggressive skew
+    // the fixed program will still allow) MUST pass `InitOracleAmm`, yet the SAME zero-price-movement
+    // round-trip attack against it must no longer yield the taker a net profit (THEOREM 4B).
+    // ---------------------------------------------------------------------
     let amm_ctx = create_prog_acc(&mut e.svm, &amm_prog, ORACLE_AMM_SIZE);
     send_ok(
         &mut e.svm,
@@ -5241,7 +5267,7 @@ fn test_31_oracle_amm_matcher_skew_rebate_drain(elf: &[u8], pv_elf: &[u8], oracl
             0, 0, m_amm_id,
             15,              // baseSpreadBps = 15 bps (0.15%)
             3,               // reduceSpreadBps = 3 bps (0.03%)
-            200,             // maxSkewBps = 200 bps (2.00%)  <-- the exploited parameter
+            28,              // maxSkewBps = 28 bps == reduceSpreadBps+baseSpreadBps+impactBps (boundary-exact!)
             10,              // impactBps = 10 bps (0.10%)
             0,               // confMultBps = 0 (feed conf is 0 anyway)
             10 * POS_SCALE,  // maxInvQty = 10 BTC (== our round-trip size, so skew saturates to maxSkewBps)
@@ -5296,9 +5322,6 @@ fn test_31_oracle_amm_matcher_skew_rebate_drain(elf: &[u8], pv_elf: &[u8], oracl
             (cap_b_now as i128 - prev_cap_b as i128) as f64 / POS_SCALE as f64,
             cap_t_now as f64 / POS_SCALE as f64,
         );
-        // Every single round trip must mechanically bleed the AMM vault -- zero price movement,
-        // zero directional exposure taken by the taker (flat at the end of every round trip).
-        assert!(cap_b_now < prev_cap_b, "round trip {} MUST drain vault B capital (zero-price-movement skew-rebate exploit)", i + 1);
         prev_cap_b = cap_b_now;
         // Global C+I+R+S+F == V == real SPL dex-vault balance must hold after EVERY single step --
         // this is a value TRANSFER (vault -> taker, +some to insurance via the trade fee), not value
@@ -5308,18 +5331,16 @@ fn test_31_oracle_amm_matcher_skew_rebate_drain(elf: &[u8], pv_elf: &[u8], oracl
 
     let cap_b_end = pfl_total_capital(&e.svm, &pfl_b);
     let cap_t_end = pfl_total_capital(&e.svm, &taker.pfl);
-    let drained = cap_b_start as i128 - cap_b_end as i128;
     let taker_net_profit = cap_t_end as i128 - cap_t_start as i128;
-    assert!(cap_t_end > cap_t_start, "taker MUST have net-extracted capital from the AMM vault with zero price risk");
+    // FIX REGRESSION: at the new boundary-exact cap, the taker must NOT net-extract capital from the
+    // vault any more -- THEOREM 4B guarantees the reduce-side rebate can never exceed what was paid
+    // opening the exact same inventory, so a zero-price-risk round trip can no longer be profitable.
+    assert!(cap_t_end <= cap_t_start, "FIX REGRESSION FAILED: taker still net-profited ${:.6} at the boundary-exact maxSkewBps cap!", taker_net_profit as f64 / POS_SCALE as f64);
     println!(
-        "       [t31] taker STARTED with ${:.6} and ENDED with ${:.6} -> net profit ${:.6} with ZERO price risk, net of every trade fee/spread/rebate the real .so actually charged",
+        "       [t31] FIX PART B CONFIRMED: {} round trips at the boundary-exact maxSkewBps=28 cap (flat ${} oracle, zero price risk): taker capital ${:.6} -> ${:.6} (net {:.6}, i.e. NO net profit) -- vault ${:.6} -> ${:.6}",
+        ROUNDTRIPS, 100,
         cap_t_start as f64 / POS_SCALE as f64, cap_t_end as f64 / POS_SCALE as f64, taker_net_profit as f64 / POS_SCALE as f64,
-    );
-    println!(
-        "       [t31] EXPLOIT CONFIRMED: {} round trips (flat ${} oracle, zero price risk) drained ${:.6} ({:.4}% of vault) from Vault B into the taker; vault=${:.6}->${:.6}, taker=${:.6}->${:.6}",
-        ROUNDTRIPS, 100, drained as f64 / POS_SCALE as f64, 100.0 * drained as f64 / cap_b_start as f64,
         cap_b_start as f64 / POS_SCALE as f64, cap_b_end as f64 / POS_SCALE as f64,
-        cap_t_start as f64 / POS_SCALE as f64, cap_t_end as f64 / POS_SCALE as f64,
     );
 }
 

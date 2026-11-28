@@ -44,6 +44,7 @@ namespace AErr
   def utilCapExceeded : UInt64 := 603
   def oracleDiverged  : UInt64 := 604
   def badPortfolio    : UInt64 := 605
+  def invalidSkewCap  : UInt64 := 606
 end AErr
 
 /-! Exact 368-byte zero-copy `OracleAmmCtx` layout (8-byte aligned).
@@ -178,6 +179,32 @@ theorem ammSkew_incentivizes_rebalancing
       omega
   · dsimp only; omega
 
+/-- The magnitude of the reduce-side **rebate** (`skewBps - reduceSpreadBps`, clamped to `0` when
+    `skewBps < reduceSpreadBps`, in which case the taker is charged a net fee, not paid a rebate). -/
+def ammRedRebateBpsNat (reduceSpread skewBps : Nat) : Nat :=
+  skewBps - min skewBps reduceSpread
+
+/-- **THEOREM 4B (`ammReduceRebate_bounded_by_total_edge`)** — closes the gap THEOREM 4 leaves open
+    (THEOREM 4's LHS collapses to `0` and proves nothing whenever `skewBps ≥ reduceSpreadBps`, which
+    is exactly the regime a round-trip drain lives in). Whenever the deployer-chosen
+    `maxSkewBps ≤ reduceSpreadBps + baseSpreadBps + impactBps` (enforced at `InitOracleAmm` /
+    `UpdateOracleAmm` time below), the reduce-side rebate paid to a taker closing out AMM inventory
+    can NEVER exceed `baseSpreadBps + impactBps` — i.e. it can never exceed what the SAME taker was
+    charged opening that exact inventory in the first place (`ammIncEdgeBpsNat` at `skewBps = 0`,
+    the minimum possible opening edge). This makes a net-profitable, zero-price-risk open→close round
+    trip impossible: whatever bps the taker is rebated on the close, they paid at least that many bps
+    (plus `reduceSpreadBps ≥ 0`) opening the position. -/
+theorem ammReduceRebate_bounded_by_total_edge
+    (inv maxInv maxSkewBps baseSpread reduceSpread impactBps : Nat)
+    (hCap : maxSkewBps ≤ reduceSpread + baseSpread + impactBps) :
+    ammRedRebateBpsNat reduceSpread (ammSkewBpsNat inv maxInv maxSkewBps) ≤ baseSpread + impactBps := by
+  unfold ammRedRebateBpsNat ammSkewBpsNat
+  have hle : (if maxInv = 0 then 0 else min maxSkewBps (inv * maxSkewBps / maxInv)) ≤ maxSkewBps := by
+    split
+    · omega
+    · exact Nat.min_le_left _ _
+  omega
+
 /-- **THEOREM 5 (`ammInvAndUtilCap_prevents_overleverage`)**:
     If `postInv ≤ maxInvQty` and `postNotional ≤ equity * maxUtilBps / 10_000` with
     `maxUtilBps ≤ 20_000` (`≤ 2×` leverage) and `mmBps ≤ 1_000` (`≤ 10%` MM), then
@@ -294,6 +321,12 @@ def handleInitOracleAmm (input : Ptr) : SolanaM Unit := do
   SolanaM.require (reduceSpreadBps <= baseSpreadBps && baseSpreadBps <= BPS_DEN &&
                    maxSkewBps <= BPS_DEN && impactBps <= BPS_DEN &&
                    confMultBps <= 50_000 && maxConfBps <= BPS_DEN && maxUtilBps <= 50_000) PErr.invalidParams
+  -- Reduce-side skew rebate (`skewBps - reduceSpreadBps`, see `handleOracleAmmQuote`) must never
+  -- exceed the opening-side edge (`baseSpreadBps + impactBps`) a taker paid to build that exact
+  -- inventory in the first place (THEOREM 4B `ammReduceRebate_bounded_by_total_edge`) — otherwise a
+  -- zero-price-risk open->close round trip nets the taker a guaranteed, risk-free profit drained
+  -- straight out of the vault.
+  SolanaM.require (maxSkewBps <= reduceSpreadBps + baseSpreadBps + impactBps) AErr.invalidSkewCap
 
   let d := AccountView.dataPtr ctx
   zeroAmmWords d 0 (AmmOff.size >>> 3)
@@ -352,6 +385,9 @@ def handleUpdateOracleAmm (input : Ptr) : SolanaM Unit := do
   SolanaM.require (reduceSpreadBps <= baseSpreadBps && baseSpreadBps <= BPS_DEN &&
                    maxSkewBps <= BPS_DEN && impactBps <= BPS_DEN &&
                    confMultBps <= 50_000 && maxUtilBps <= 50_000) PErr.invalidParams
+  -- Same reduce-side skew-rebate cap as `handleInitOracleAmm` (THEOREM 4B) -- an owner update MUST
+  -- NOT be able to re-open the zero-price-risk round-trip drain either.
+  SolanaM.require (maxSkewBps <= reduceSpreadBps + baseSpreadBps + impactBps) AErr.invalidSkewCap
 
   storeU8  d AmmOff.paused          paused
   storeU64 d AmmOff.baseSpreadBps   baseSpreadBps

@@ -1040,9 +1040,10 @@ theorem oracleAmm_update_preserves_immutable_feed_and_market
   obtain ⟨v8, s₂₅, hv8, h25⟩ := bind_ok_elim h24; unfold loadU64 rawLoadU64 at hv8; injection hv8 with _ hs₂₅; subst s₂₅
   obtain ⟨_, s₂₆, rp1, h26⟩ := bind_ok_elim h25; have ⟨_, hs₂₆⟩ := require_ok_elim rp1; subst s₂₆
   obtain ⟨_, s₂₇, rp2, h27⟩ := bind_ok_elim h26; have ⟨_, hs₂₇⟩ := require_ok_elim rp2; subst s₂₇
-  unfold storeU8 rawStoreU8 storeU64 rawStoreU64 at h27
-  dsimp only [Bind.bind, SolanaM.bind] at h27
-  cases h27
+  obtain ⟨_, s₂₈, rp3, h28⟩ := bind_ok_elim h27; have ⟨_, hs₂₈⟩ := require_ok_elim rp3; subst s₂₈
+  unfold storeU8 rawStoreU8 storeU64 rawStoreU64 at h28
+  dsimp only [Bind.bind, SolanaM.bind] at h28
+  cases h28
   refine ⟨ctx, owner, ix, pid, hp, fun hd => ?_⟩
   have h368 : OracleAmmMatcher.AmmOff.size.toNat = 368 := rfl
   have hdN : (AccountView.dataPtr ctx).toNat + 368 < 2 ^ 64 := by simpa [h368] using hd
